@@ -1,12 +1,15 @@
+use crate::block::entities::banner::{BannerBlockEntity, banner_base_color_from_block_name};
 use crate::entity::player::Player;
 use crate::world::World;
 use dashmap::DashMap;
 use pumpkin_data::{
     dimension::Dimension,
     map_color::MapColor,
+    map_decoration::MapDecorationType,
     structures::{StructureKeys, StructurePlacementType, StructureSet},
     tag::{self, RegistryKey, WorldgenBiome},
 };
+use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_world::{
     generation::generator::structure_finder::{
@@ -30,6 +33,13 @@ use std::{
     },
 };
 use tracing::warn;
+
+/// Vanilla `MapItemSavedData.toggleBanner` refuses new markers once more than
+/// this many tracked decorations (banners, frames and similar) exist.
+const MAX_TRACKED_DECORATIONS: usize = 256;
+/// A marker is only drawn while it is at most this many map pixels (half pixels
+/// at scale 0) from the map centre, vanilla's `isInsideMap`.
+const MAP_MARKER_RANGE: f32 = 63.0;
 
 const MAP_BRIGHTNESS_LOW: u8 = 0;
 const MAP_BRIGHTNESS_NORMAL: u8 = 1;
@@ -239,6 +249,92 @@ impl MapData {
         self.dirty = true;
     }
 
+    /// Vanilla `MapItemSavedData.toggleBanner`: adds the banner at `pos` as a marker,
+    /// or removes it when it already is one. Returns whether the map changed.
+    pub fn toggle_banner(&mut self, world: &World, pos: BlockPos) -> bool {
+        let (dx, dz) = self.marker_offset(pos);
+        if !is_inside_map(dx, dz) {
+            return false;
+        }
+        let Some(banner) = banner_at(world, pos) else {
+            return false;
+        };
+        if let Some(index) = self.banners.iter().position(|marker| *marker == banner) {
+            self.banners.remove(index);
+        } else if self.tracked_decoration_count() <= MAX_TRACKED_DECORATIONS {
+            self.banners.retain(|marker| marker.pos != banner.pos);
+            self.banners.push(banner);
+        } else {
+            return false;
+        }
+        self.dirty = true;
+        self.save_dirty = true;
+        true
+    }
+
+    /// Vanilla `MapItemSavedData.checkBanners`: drops markers whose banner was
+    /// removed, recoloured or renamed. Markers in chunks that are not loaded stay.
+    pub fn check_banners(&mut self, world: &World) {
+        let before = self.banners.len();
+        self.banners.retain(|marker| {
+            let pos = BlockPos::new(marker.pos[0], marker.pos[1], marker.pos[2]);
+            world.get_block_state_id_if_loaded(&pos).is_none()
+                || banner_at(world, pos).as_ref() == Some(marker)
+        });
+        if self.banners.len() != before {
+            self.dirty = true;
+            self.save_dirty = true;
+        }
+    }
+
+    /// The map icons for the banner markers that are drawn on this map.
+    #[must_use]
+    pub fn banner_decorations(&self) -> Vec<MapDecoration> {
+        self.banners
+            .iter()
+            .filter_map(|marker| {
+                let pos = BlockPos::new(marker.pos[0], marker.pos[1], marker.pos[2]);
+                let (dx, dz) = self.marker_offset(pos);
+                if !is_inside_map(dx, dz) && !self.unlimited_tracking {
+                    return None;
+                }
+                let icon_type =
+                    MapDecorationType::from_name(&format!("banner_{}", marker.color))?.id;
+                Some(MapDecoration {
+                    icon_type: icon_type as i32,
+                    x: clamp_map_coordinate(dx),
+                    z: clamp_map_coordinate(dz),
+                    direction: BANNER_ICON_DIRECTION,
+                    display_name: match &marker.name {
+                        Some(NbtTag::String(name)) => Some(name.to_string()),
+                        _ => None,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    fn tracked_decoration_count(&self) -> usize {
+        let targets = self
+            .decorations
+            .iter()
+            .filter(|decoration| {
+                MapDecorationType::from_id(decoration.icon_type as u32)
+                    .is_some_and(|decoration_type| decoration_type.track_count)
+            })
+            .count();
+        self.banners.len() + self.frames.len() + targets
+    }
+
+    /// Offset of the middle of the block column from the map centre, in map pixels.
+    fn marker_offset(&self, pos: BlockPos) -> (f32, f32) {
+        let scale = (1 << self.scale) as f32;
+        (
+            (pos.0.x as f32 + 0.5 - self.center_x as f32) / scale,
+            (pos.0.z as f32 + 0.5 - self.center_z as f32) / scale,
+        )
+    }
+
     /// Ports vanilla `MapItem.renderBiomePreviewMap`.
     pub fn render_biome_preview(&mut self, world: &World) {
         if world.dimension != self.dimension {
@@ -369,6 +465,7 @@ impl MapData {
         if world.dimension != self.dimension {
             return;
         }
+        self.check_banners(&world);
         let scale = 1 << self.scale;
         let center_x = self.center_x;
         let center_z = self.center_z;
@@ -425,6 +522,42 @@ impl MapData {
             }
         }
     }
+}
+
+/// Vanilla draws banner markers with rotation `180.0`, which rounds to this.
+const BANNER_ICON_DIRECTION: i8 = 8;
+
+fn is_inside_map(dx: f32, dz: f32) -> bool {
+    (-MAP_MARKER_RANGE..=MAP_MARKER_RANGE).contains(&dx)
+        && (-MAP_MARKER_RANGE..=MAP_MARKER_RANGE).contains(&dz)
+}
+
+/// Vanilla `MapItemSavedData.clampMapCoordinate`.
+fn clamp_map_coordinate(delta: f32) -> i8 {
+    if delta <= -MAP_MARKER_RANGE {
+        i8::MIN
+    } else if delta >= MAP_MARKER_RANGE {
+        i8::MAX
+    } else {
+        (delta * 2.0 + 0.5) as i8
+    }
+}
+
+/// Vanilla `MapBanner.fromWorld`: the banner block entity at `pos`, if any.
+fn banner_at(world: &World, pos: BlockPos) -> Option<MapBannerSaveData> {
+    let entity = world.get_block_entity(&pos)?;
+    let banner = entity.as_any().downcast_ref::<BannerBlockEntity>()?;
+    let color = banner_base_color_from_block_name(world.get_block(&pos).name)?;
+    let name = banner
+        .custom_name
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Some(MapBannerSaveData {
+        pos: [pos.0.x, pos.0.y, pos.0.z],
+        color: color.name().to_string(),
+        name: name.map(|name| NbtTag::String(name.into())),
+    })
 }
 
 #[derive(Clone)]

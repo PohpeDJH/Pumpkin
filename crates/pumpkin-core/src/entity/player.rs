@@ -7755,18 +7755,14 @@ impl Player {
                             });
                         }
                     }
-                    icons.extend(map_data.decorations.iter().map(|decoration| {
-                        MapIcon {
-                            icon_type: VarInt(decoration.icon_type),
-                            x: decoration.x,
-                            z: decoration.z,
-                            direction: decoration.direction,
-                            display_name: decoration
-                                .display_name
-                                .as_ref()
-                                .map(|name| TextComponent::text(name.clone())),
-                        }
-                    }));
+                    let banner_decorations = map_data.banner_decorations();
+                    icons.extend(
+                        map_data
+                            .decorations
+                            .iter()
+                            .chain(&banner_decorations)
+                            .map(map_icon),
+                    );
 
                     let colors = needs_pixels.then(|| {
                         map_data.synced_players.insert(player_entity_id);
@@ -10955,6 +10951,19 @@ impl InventoryPlayer for Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some((data.locked, data.scale))
+    }
+}
+
+fn map_icon(decoration: &crate::world::map::MapDecoration) -> MapIcon {
+    MapIcon {
+        icon_type: VarInt(decoration.icon_type),
+        x: decoration.x,
+        z: decoration.z,
+        direction: decoration.direction,
+        display_name: decoration
+            .display_name
+            .as_ref()
+            .map(|name| TextComponent::text(name.clone())),
     }
 }
 
